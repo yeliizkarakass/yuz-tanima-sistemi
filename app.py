@@ -56,11 +56,8 @@ HTML_PAGE = """
 </html>
 """
 
-hog = cv2.HOGDescriptor((64, 64), (16, 16), (8, 8), (8, 8), 9)
-
 def get_embedding(img_bgr):
     h, w = img_bgr.shape[:2]
-    # Merkeze odaklan (arka plan gürültüsünü kes)
     cy, cx = h // 2, w // 2
     size = int(min(h, w) * 0.65)
     y1, y2 = max(0, cy - size // 2), min(h, cy + size // 2)
@@ -72,7 +69,11 @@ def get_embedding(img_bgr):
     gray = cv2.equalizeHist(gray)
     gray = cv2.GaussianBlur(gray, (3, 3), 0)
 
-    vec = hog.compute(gray).flatten()
+    gx = cv2.Sobel(gray, cv2.CV_32F, 1, 0, ksize=3)
+    gy = cv2.Sobel(gray, cv2.CV_32F, 0, 1, ksize=3)
+    mag = np.sqrt(gx**2 + gy**2)
+
+    vec = mag.flatten()
     norm = np.linalg.norm(vec)
     if norm > 0:
         vec = vec / norm
@@ -120,7 +121,6 @@ def recognize():
     if frame is None:
         return "BAD_IMAGE", 400
 
-    # Hem normal hem yatay aynalanmış (mirror) halini kontrol et
     vec_normal = get_embedding(frame)
     vec_flip = get_embedding(cv2.flip(frame, 1))
 
@@ -135,10 +135,10 @@ def recognize():
             continue
         ref_vec = get_embedding(ref_img)
         score = max(float(np.dot(vec_normal, ref_vec)), float(np.dot(vec_flip, ref_vec)))
-        print(f"Karsilastirma -> {fname}: {score:.3f}")
+        print(f"Karsilastirma -> {fname}: {score:.3f}", flush=True)
         if score > best_score:
             best_score = score
-            if score > 0.62:
+            if score > 0.58:
                 matched_name = os.path.splitext(fname)[0].replace("_", " ")
 
     try:
