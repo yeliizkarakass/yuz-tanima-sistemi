@@ -2,6 +2,7 @@ import os
 import base64
 import threading
 import cv2
+import mediapipe as mp
 import numpy as np
 import requests
 from flask import Flask, request, render_template_string, redirect, url_for
@@ -12,6 +13,9 @@ SCRIPT_URL = "https://script.google.com/macros/s/AKfycby2B06NdXpPVYU76Nzj7EOkrZU
 DB_DIR = "known_faces"
 LAST_CAPTURE_PATH = "last_capture.jpg"
 os.makedirs(DB_DIR, exist_ok=True)
+
+mp_face = mp.solutions.face_detection.FaceDetection(model_selection=0, min_detection_confidence=0.4)
+last_debug_info = "Henüz tarama yapılmadı."
 
 HTML_PAGE = """
 <!doctype html>
@@ -29,12 +33,14 @@ HTML_PAGE = """
     .del-btn { background: #d93025; width: auto; padding: 6px 12px; font-size: 13px; margin-top: 0; }
     .person-item { display: flex; justify-content: space-between; align-items: center; padding: 10px 0; border-bottom: 1px solid #eee; }
     .msg { padding: 10px; background: #e8f0fe; color: #1967d2; border-radius: 8px; margin-bottom: 15px; }
+    .debug { padding: 10px; background: #fef7e0; color: #b06000; border-radius: 8px; margin-bottom: 12px; font-size: 14px; }
     img.preview { width: 100%; max-height: 260px; object-fit: contain; border-radius: 8px; border: 1px solid #ddd; margin-top: 10px; background: #000; }
   </style>
 </head>
 <body>
   <div class="card">
     <h2>Kameradan Son Gelen Kare</h2>
+    <div class="debug"><strong>Son Analiz:</strong> {{ debug_info }}</div>
     {% if message %}<div class="msg">{{ message }}</div>{% endif %}
     {% if last_img_b64 %}
       <img class="preview" src="data:image/jpeg;base64,{{ last_img_b64 }}" alt="Son Kare">
@@ -74,27 +80,53 @@ HTML_PAGE = """
 </html>
 """
 
-def get_embedding(img_bgr):
+def crop_face(img_bgr):
     h, w = img_bgr.shape[:2]
+    rgb = cv2.cvtColor(img_bgr, cv2.COLOR_BGR2RGB)
+    res = mp_face.process(rgb)
+    if res.detections:
+        det = res.detections[0]
+        box = det.location_data.relative_bounding_box
+        x1 = max(0, int(box.xmin * w))
+        y1 = max(0, int(box.ymin * h))
+        x2 = min(w, int((box.xmin + box.width) * w))
+        y2 = min(h, int((box.ymin + box.height) * h))
+        if (x2 - x1) > 20 and (y2 - y1) > 20:
+            return img_bgr[y1:y2, x1:x2]
     cy, cx = h // 2, w // 2
-    size = int(min(h, w) * 0.55)
-    y1, y2 = max(0, cy - size // 2), min(h, cy + size // 2)
-    x1, x2 = max(0, cx - size // 2), min(w, cx + size // 2)
-    roi = img_bgr[y1:y2, x1:x2]
+    size = int(min(h, w) * 0.5)
+    return img_bgr[max(0, cy - size // 2):min(h, cy + size // 2), max(0, cx - size // 2):min(w, cx + size // 2)]
 
-    gray = cv2.cvtColor(roi, cv2.COLOR_BGR2GRAY)
-    gray = cv2.resize(gray, (64, 64))
-    gray = cv2.equalizeHist(gray)
-    gray = cv2.GaussianBlur(gray, (3, 3), 0)
+def get_embedding(img_bgr):
+    face = crop_face(img_bgr)
+    face = cv2.resize(face, (64, 64))
+    lab = cv2.cvtColor(face, cv2.COLOR_BGR2LAB)
+    l, a, b = cv2.split(lab)
+    l = cv2.equalizeHist(l)
+    lab = cv2.merge((l, a, b))
 
-    gx = cv2.Sobel(gray, cv2.CV_32F, 1, 0, ksize=3)
-    gy = cv2.Sobel(gray, cv2.CV_32F, 0, 1, ksize=3)
-    mag = np.sqrt(gx**2 + gy**2)
+    # 4x4 grid renk + parlaklık histogramı (kafa kaymasına ve açıya dayanıklı)
+    feats = []
+    for r in range(4):
+        for c in range(4):
+            patch = lab[r*16:(r+1)*16, c*16:(c+1)*16]
+            for ch in range(3):
+                hist = cv2.calcHist([patch], [ch], None, [8], [0, 256])
+                cv2.normalize(hist, hist)
+                feats.append(hist.flatten())
 
-    vec = mag.flatten()
+    # Düşük çözünürlüklü yapısal yüz haritası (16x16)
+    small_gray = cv2.resize(l, (16, 16)).astype(np.float32).flatten()
+    small_gray -= np.mean(small_gray)
+    s_norm = np.linalg.norm(small_gray)
+    if s_norm > 0:
+        small_gray /= s_norm
+    feats.append(small_gray * 1.5)
+
+    vec = np.concatenate(feats).astype(np.float32)
     norm = np.linalg.norm(vec)
     if norm > 0:
-        vec = vec / norm
+        vec /= norm
     return vec
 
 def log_to_sheets_async(person_name):
@@ -111,7 +143,7 @@ def index():
     if os.path.exists(LAST_CAPTURE_PATH):
         with open(LAST_CAPTURE_PATH, "rb") as f:
             last_img_b64 = base64.b64encode(f.read()).decode("utf-8")
-    return render_template_string(HTML_PAGE, people=people, message=msg, last_img_b64=last_img_b64)
+    return render_template_string(HTML_PAGE, people=people, message=msg, last_img_b64=last_img_b64, debug_info=last_debug_info)
 
 @app.route("/save_last", methods=["POST"])
 def save_last():
@@ -148,6 +180,7 @@ def delete_person():
 
 @app.route("/recognize", methods=["POST"])
 def recognize():
+    global last_debug_info
     raw_data = request.data
     if not raw_data:
         return "NO_IMAGE", 400
@@ -163,6 +196,7 @@ def recognize():
     vec_flip = get_embedding(cv2.flip(frame, 1))
 
     best_score = -1.0
+    best_candidate = "Yok"
     matched_name = "Tanimsiz Kisi"
 
     for fname in os.listdir(DB_DIR):
@@ -173,11 +207,14 @@ def recognize():
             continue
         ref_vec = get_embedding(ref_img)
         score = max(float(np.dot(vec_normal, ref_vec)), float(np.dot(vec_flip, ref_vec)))
+        person_label = os.path.splitext(fname)[0].replace("_", " ")
         if score > best_score:
             best_score = score
-            if score > 0.62:
-                matched_name = os.path.splitext(fname)[0].replace("_", " ")
+            best_candidate = person_label
+            if score > 0.72:
+                matched_name = person_label
 
+    last_debug_info = f"Sonuç: {matched_name} (En yakın: {best_candidate} | Skor: {best_score:.2f})"
     threading.Thread(target=log_to_sheets_async, args=(matched_name,), daemon=True).start()
     return matched_name, 200
 
