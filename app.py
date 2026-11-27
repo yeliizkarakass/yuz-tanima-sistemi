@@ -56,23 +56,27 @@ HTML_PAGE = """
 </html>
 """
 
-def extract_face_features(img_bgr):
-    h, w = img_bgr.shape[:2]
-    y1, y2 = int(h * 0.15), int(h * 0.85)
-    x1, x2 = int(w * 0.15), int(w * 0.85)
-    roi = img_bgr[y1:y2, x1:x2]
-    gray = cv2.cvtColor(roi, cv2.COLOR_BGR2GRAY)
-    gray = cv2.resize(gray, (128, 128))
-    gray = cv2.equalizeHist(gray)
+hog = cv2.HOGDescriptor((64, 64), (16, 16), (8, 8), (8, 8), 9)
 
-    hists = []
-    for r in range(4):
-        for c in range(4):
-            patch = gray[r*32:(r+1)*32, c*32:(c+1)*32]
-            hist = cv2.calcHist([patch], [0], None, [16], [0, 256])
-            cv2.normalize(hist, hist)
-            hists.append(hist.flatten())
-    return np.concatenate(hists).astype(np.float32)
+def get_embedding(img_bgr):
+    h, w = img_bgr.shape[:2]
+    # Merkeze odaklan (arka plan gürültüsünü kes)
+    cy, cx = h // 2, w // 2
+    size = int(min(h, w) * 0.65)
+    y1, y2 = max(0, cy - size // 2), min(h, cy + size // 2)
+    x1, x2 = max(0, cx - size // 2), min(w, cx + size // 2)
+    roi = img_bgr[y1:y2, x1:x2]
+
+    gray = cv2.cvtColor(roi, cv2.COLOR_BGR2GRAY)
+    gray = cv2.resize(gray, (64, 64))
+    gray = cv2.equalizeHist(gray)
+    gray = cv2.GaussianBlur(gray, (3, 3), 0)
+
+    vec = hog.compute(gray).flatten()
+    norm = np.linalg.norm(vec)
+    if norm > 0:
+        vec = vec / norm
+    return vec
 
 @app.route("/", methods=["GET"])
 def index():
@@ -116,7 +120,10 @@ def recognize():
     if frame is None:
         return "BAD_IMAGE", 400
 
-    target_feat = extract_face_features(frame)
+    # Hem normal hem yatay aynalanmış (mirror) halini kontrol et
+    vec_normal = get_embedding(frame)
+    vec_flip = get_embedding(cv2.flip(frame, 1))
+
     best_score = -1.0
     matched_name = "Tanimsiz Kisi"
 
@@ -126,11 +133,12 @@ def recognize():
         ref_img = cv2.imread(os.path.join(DB_DIR, fname))
         if ref_img is None:
             continue
-        ref_feat = extract_face_features(ref_img)
-        score = cv2.compareHist(target_feat, ref_feat, cv2.HISTCMP_CORREL)
+        ref_vec = get_embedding(ref_img)
+        score = max(float(np.dot(vec_normal, ref_vec)), float(np.dot(vec_flip, ref_vec)))
+        print(f"Karsilastirma -> {fname}: {score:.3f}")
         if score > best_score:
             best_score = score
-            if score > 0.50:
+            if score > 0.62:
                 matched_name = os.path.splitext(fname)[0].replace("_", " ")
 
     try:
