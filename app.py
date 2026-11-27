@@ -1,12 +1,11 @@
 import os
 import time
-import base64
 import threading
 import urllib.request
 import cv2
 import numpy as np
 import requests
-from flask import Flask, request, render_template_string, redirect, url_for
+from flask import Flask, request, render_template_string, redirect, url_for, jsonify, send_file
 
 app = Flask(__name__)
 
@@ -32,9 +31,9 @@ detector = cv2.FaceDetectorYN.create(YUNET_PATH, "", (320, 320), 0.6, 0.3, 5000)
 recognizer = cv2.FaceRecognizerSF.create(SFACE_PATH, "")
 
 face_db = []
-last_debug_info = "Henüz tarama yapılmadı."
+last_debug_info = "Kamera bekleniyor..."
+frame_counter = 0
 
-# Otomatik kamera kayıt modu durumu
 auto_reg = {
     "active": False,
     "name": "",
@@ -65,7 +64,7 @@ HTML_PAGE = """
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>Akıllı Biyometrik Yüz Tanıma</title>
+  <title>Canlı Biyometrik Yüz Tanıma</title>
   <style>
     body { font-family: Arial, sans-serif; max-width: 540px; margin: 20px auto; padding: 0 16px; background: #f4f6f8; }
     .card { background: white; padding: 20px; border-radius: 12px; box-shadow: 0 2px 8px rgba(0,0,0,0.08); margin-bottom: 16px; }
@@ -76,33 +75,30 @@ HTML_PAGE = """
     .person-item { display: flex; justify-content: space-between; align-items: center; padding: 10px 0; border-bottom: 1px solid #eee; }
     .msg { padding: 10px; background: #e8f0fe; color: #1967d2; border-radius: 8px; margin-bottom: 12px; }
     .debug { padding: 10px; background: #fef7e0; color: #b06000; border-radius: 8px; margin-bottom: 12px; font-size: 14px; }
-    .active-reg { padding: 12px; background: #e6f4ea; color: #137333; border: 1px solid #188038; border-radius: 8px; margin-bottom: 12px; font-weight: bold; }
-    img.preview { width: 100%; max-height: 230px; object-fit: contain; border-radius: 8px; border: 1px solid #ddd; margin-top: 10px; background: #000; }
+    .reg-banner { padding: 12px; background: #e6f4ea; color: #137333; border: 2px solid #188038; border-radius: 8px; margin-bottom: 12px; font-weight: bold; display: none; }
+    img.preview { width: 100%; height: 260px; object-fit: contain; border-radius: 8px; border: 2px solid #222; margin-top: 10px; background: #111; }
     .badge { background: #e6f4ea; color: #137333; padding: 3px 8px; border-radius: 6px; font-size: 12px; margin-left: 6px; }
+    .live-dot { display: inline-block; width: 10px; height: 10px; background: #d93025; border-radius: 50%; margin-right: 6px; animation: blink 1s infinite; }
+    @keyframes blink { 50% { opacity: 0.2; } }
   </style>
 </head>
 <body>
   <div class="card">
-    <h2>1. Kameradan Otomatik Hızlı Kayıt</h2>
-    <div class="debug"><strong>Canlı Durum:</strong> {{ debug_info }}</div>
-    {% if reg_active %}
-      <div class="active-reg">KAYIT MODU AKTİF: '{{ reg_name }}' için kameraya bakın ({{ reg_count }}/3 kare alındı)... Sayfayı birkaç saniye sonra yenileyin.</div>
-    {% endif %}
+    <h2><span class="live-dot"></span>Canlı Kamera Ekranı ve Hızlı Kayıt</h2>
+    <div id="debugBox" class="debug"><strong>Canlı Durum:</strong> {{ debug_info }}</div>
+    <div id="regBanner" class="reg-banner"></div>
     {% if message %}<div class="msg">{{ message }}</div>{% endif %}
 
-    <form method="post" action="/start_auto_reg">
-      <input type="text" name="name" placeholder="Kişi Adı (Örn: Buse)" required>
-      <button type="submit" class="green-btn">Otomatik Kamera Kaydını Başlat (15 sn)</button>
-    </form>
+    <img id="liveFeed" class="preview" src="/latest.jpg?t=0" alt="Canlı Kamera Görüntüsü" onerror="this.style.opacity=0.4">
 
-    {% if last_img_b64 %}
-      <img class="preview" src="data:image/jpeg;base64,{{ last_img_b64 }}" alt="Son Kare">
-    {% endif %}
+    <div style="margin-top: 12px;">
+      <input type="text" id="regNameInput" placeholder="Kişi Adı (Örn: Buse)" required>
+      <button type="button" class="green-btn" onclick="startLiveReg()">Canlı Kaydı Başlat (Düz → Sağ → Sol)</button>
+    </div>
   </div>
 
   <div class="card">
-    <h2>2. Galeriden Tek Tıkla Kayıt (Çoklu Seçim)</h2>
-    <p style="font-size:13px; color:#555; margin-top:0;">Tek bir düz fotoğraf bile seçseniz sistem sağ/sol aynalı biyometrik profilleri otomatik üretir.</p>
+    <h2>Galeriden Tek Tıkla Kayıt</h2>
     <form method="post" action="/upload_photos" enctype="multipart/form-data">
       <input type="text" name="name" placeholder="Kişi Adı (Örn: Yeliz Karakaş)" required>
       <input type="file" name="photos" accept="image/*" multiple required>
@@ -127,6 +123,62 @@ HTML_PAGE = """
       <p style="color:#666;">Henüz kayıtlı kişi yok.</p>
     {% endfor %}
   </div>
+
+  <script>
+    let lastFrameId = -1;
+    let wasRegActive = false;
+
+    function startLiveReg() {
+      const name = document.getElementById("regNameInput").value.trim();
+      if (!name) {
+        alert("Lütfen önce kişi adını yazın.");
+        return;
+      }
+      fetch("/api/start_reg", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ name: name })
+      })
+      .then(r => r.json())
+      .then(data => {
+        wasRegActive = true;
+        updateStatus();
+      });
+    }
+
+    function updateStatus() {
+      fetch("/api/status")
+        .then(r => r.json())
+        .then(data => {
+          document.getElementById("debugBox").innerHTML = "<strong>Canlı Durum:</strong> " + data.debug;
+
+          if (data.frame_id !== lastFrameId && data.has_image) {
+            lastFrameId = data.frame_id;
+            const img = document.getElementById("liveFeed");
+            img.style.opacity = 1;
+            img.src = "/latest.jpg?t=" + data.frame_id + "_" + Date.now();
+          }
+
+          const banner = document.getElementById("regBanner");
+          if (data.reg_active) {
+            wasRegActive = true;
+            banner.style.display = "block";
+            const steps = ["1/3: Düz bakın", "2/3: Hafif sağa dönün", "3/3: Hafif sola dönün"];
+            const stepText = steps[data.reg_count] || "Tamamlanıyor...";
+            banner.innerText = "KAYIT AKTİF (" + data.reg_name + ") — " + stepText + " (" + data.reg_count + "/3)";
+          } else {
+            banner.style.display = "none";
+            if (wasRegActive) {
+              wasRegActive = false;
+              location.reload();
+            }
+          }
+        })
+        .catch(() => {});
+    }
+
+    setInterval(updateStatus, 450);
+  </script>
 </body>
 </html>
 """
@@ -163,37 +215,39 @@ def index():
     grouped = {}
     for item in face_db:
         grouped[item["name"]] = grouped.get(item["name"], 0) + 1
+    return render_template_string(HTML_PAGE, grouped=grouped, message=msg, debug_info=last_debug_info)
 
-    last_img_b64 = None
+@app.route("/latest.jpg")
+def latest_jpg():
     if os.path.exists(LAST_CAPTURE_PATH):
-        with open(LAST_CAPTURE_PATH, "rb") as f:
-            last_img_b64 = base64.b64encode(f.read()).decode("utf-8")
+        return send_file(LAST_CAPTURE_PATH, mimetype="image/jpeg")
+    return "", 404
 
-    is_active = auto_reg["active"] and (time.time() < auto_reg["expires"])
-    if not is_active:
-        auto_reg["active"] = False
-
-    return render_template_string(
-        HTML_PAGE,
-        grouped=grouped,
-        message=msg,
-        last_img_b64=last_img_b64,
-        debug_info=last_debug_info,
-        reg_active=is_active,
-        reg_name=auto_reg["name"],
-        reg_count=auto_reg["count"]
-    )
-
-@app.route("/start_auto_reg", methods=["POST"])
-def start_auto_reg():
-    name = request.form.get("name", "").strip()
+@app.route("/api/start_reg", methods=["POST"])
+def api_start_reg():
+    data = request.get_json(silent=True) or {}
+    name = data.get("name", "").strip()
     if not name:
-        return redirect(url_for("index", msg="Lütfen isim girin."))
+        return jsonify({"ok": False}), 400
     auto_reg["active"] = True
     auto_reg["name"] = name
     auto_reg["count"] = 0
-    auto_reg["expires"] = time.time() + 18.0
-    return redirect(url_for("index", msg=f"'{name}' için 18 saniyelik otomatik kamera kaydı başladı! Kameraya bakıp başınızı hafif sağa-sola çevirin."))
+    auto_reg["expires"] = time.time() + 25.0
+    return jsonify({"ok": True})
+
+@app.route("/api/status")
+def api_status():
+    is_active = auto_reg["active"] and (time.time() < auto_reg["expires"])
+    if not is_active:
+        auto_reg["active"] = False
+    return jsonify({
+        "debug": last_debug_info,
+        "frame_id": frame_counter,
+        "has_image": os.path.exists(LAST_CAPTURE_PATH),
+        "reg_active": is_active,
+        "reg_name": auto_reg["name"],
+        "reg_count": auto_reg["count"]
+    })
 
 @app.route("/upload_photos", methods=["POST"])
 def upload_photos():
@@ -209,7 +263,6 @@ def upload_photos():
         if img is None:
             continue
 
-        # 1. Orijinal fotoğraf vektörü
         vec_orig = extract_biometric_vector(img)
         if vec_orig is not None:
             label = f"Foto-{idx+1}"
@@ -217,7 +270,6 @@ def upload_photos():
             threading.Thread(target=save_vector_async, args=(name, label, vec_orig), daemon=True).start()
             added += 1
 
-        # 2. Yatay aynalanmış vektör (sağ/sol açı toleransı için otomatik çoğaltma)
         vec_flip = extract_biometric_vector(cv2.flip(img, 1))
         if vec_flip is not None:
             label_f = f"Ayna-{idx+1}"
@@ -227,7 +279,7 @@ def upload_photos():
 
     if added == 0:
         return redirect(url_for("index", msg="Fotoğraflarda net yüz tespit edilemedi."))
-    return redirect(url_for("index", msg=f"'{name}' için {added} adet biyometrik açı vektörü otomatik oluşturuldu ve kaydedildi!"))
+    return redirect(url_for("index", msg=f"'{name}' için {added} biyometrik açı vektörü kaydedildi!"))
 
 @app.route("/delete", methods=["POST"])
 def delete_person():
@@ -242,7 +294,7 @@ def delete_person():
 
 @app.route("/recognize", methods=["POST"])
 def recognize():
-    global last_debug_info
+    global last_debug_info, frame_counter
     raw_data = request.data
     if not raw_data:
         return "NO_IMAGE", 400
@@ -253,13 +305,13 @@ def recognize():
         return "BAD_IMAGE", 400
 
     cv2.imwrite(LAST_CAPTURE_PATH, frame)
-    query_vec = extract_biometric_vector(frame)
+    frame_counter += 1
 
+    query_vec = extract_biometric_vector(frame)
     if query_vec is None:
-        last_debug_info = "Karede biyometrik yüz noktası bulunamadı."
+        last_debug_info = "Kamerada yüz noktası bekleniyor..."
         return "Tanimsiz Kisi", 200
 
-    # Otomatik kayıt modu açıksa tanıma yerine doğrudan kişiye kaydet
     if auto_reg["active"] and time.time() < auto_reg["expires"] and auto_reg["count"] < auto_reg["target"]:
         auto_reg["count"] += 1
         c = auto_reg["count"]
@@ -270,9 +322,9 @@ def recognize():
 
         if c >= auto_reg["target"]:
             auto_reg["active"] = False
-            last_debug_info = f"'{person_name}' otomatik kaydı tamamlandı (3/3 kare)!"
+            last_debug_info = f"'{person_name}' kaydı tamamlandı (3/3)!"
         else:
-            last_debug_info = f"'{person_name}' kaydediliyor ({c}/3 kare alındı)..."
+            last_debug_info = f"'{person_name}' kaydediliyor ({c}/3)..."
         return person_name, 200
 
     best_score = -1.0
