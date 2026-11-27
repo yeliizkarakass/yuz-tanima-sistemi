@@ -2,7 +2,6 @@ import os
 import base64
 import threading
 import cv2
-import mediapipe as mp
 import numpy as np
 import requests
 from flask import Flask, request, render_template_string, redirect, url_for
@@ -14,7 +13,6 @@ DB_DIR = "known_faces"
 LAST_CAPTURE_PATH = "last_capture.jpg"
 os.makedirs(DB_DIR, exist_ok=True)
 
-mp_face = mp.solutions.face_detection.FaceDetection(model_selection=0, min_detection_confidence=0.4)
 last_debug_info = "Henüz tarama yapılmadı."
 
 HTML_PAGE = """
@@ -80,32 +78,39 @@ HTML_PAGE = """
 </html>
 """
 
-def crop_face(img_bgr):
+def auto_crop_face(img_bgr):
     h, w = img_bgr.shape[:2]
-    rgb = cv2.cvtColor(img_bgr, cv2.COLOR_BGR2RGB)
-    res = mp_face.process(rgb)
-    if res.detections:
-        det = res.detections[0]
-        box = det.location_data.relative_bounding_box
-        x1 = max(0, int(box.xmin * w))
-        y1 = max(0, int(box.ymin * h))
-        x2 = min(w, int((box.xmin + box.width) * w))
-        y2 = min(h, int((box.ymin + box.height) * h))
-        if (x2 - x1) > 20 and (y2 - y1) > 20:
+    ycrcb = cv2.cvtColor(img_bgr, cv2.COLOR_BGR2YCrCb)
+    mask = cv2.inRange(ycrcb, np.array([0, 133, 77]), np.array([255, 173, 127]))
+    kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (5, 5))
+    mask = cv2.morphologyEx(mask, cv2.MORPH_OPEN, kernel)
+    mask = cv2.morphologyEx(mask, cv2.MORPH_CLOSE, kernel)
+
+    contours, _ = cv2.findContours(mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+    if contours:
+        largest = max(contours, key=cv2.contourArea)
+        if cv2.contourArea(largest) > (h * w * 0.04):
+            x, y, bw, bh = cv2.boundingRect(largest)
+            pad_x = int(bw * 0.1)
+            pad_y = int(bh * 0.1)
+            x1 = max(0, x - pad_x)
+            y1 = max(0, y - pad_y)
+            x2 = min(w, x + bw + pad_x)
+            y2 = min(h, y + bh + pad_y)
             return img_bgr[y1:y2, x1:x2]
+
     cy, cx = h // 2, w // 2
-    size = int(min(h, w) * 0.5)
+    size = int(min(h, w) * 0.55)
     return img_bgr[max(0, cy - size // 2):min(h, cy + size // 2), max(0, cx - size // 2):min(w, cx + size // 2)]
 
 def get_embedding(img_bgr):
-    face = crop_face(img_bgr)
+    face = auto_crop_face(img_bgr)
     face = cv2.resize(face, (64, 64))
     lab = cv2.cvtColor(face, cv2.COLOR_BGR2LAB)
     l, a, b = cv2.split(lab)
     l = cv2.equalizeHist(l)
     lab = cv2.merge((l, a, b))
 
-    # 4x4 grid renk + parlaklık histogramı (kafa kaymasına ve açıya dayanıklı)
     feats = []
     for r in range(4):
         for c in range(4):
@@ -115,7 +120,6 @@ def get_embedding(img_bgr):
                 cv2.normalize(hist, hist)
                 feats.append(hist.flatten())
 
-    # Düşük çözünürlüklü yapısal yüz haritası (16x16)
     small_gray = cv2.resize(l, (16, 16)).astype(np.float32).flatten()
     small_gray -= np.mean(small_gray)
     s_norm = np.linalg.norm(small_gray)
@@ -211,7 +215,7 @@ def recognize():
         if score > best_score:
             best_score = score
             best_candidate = person_label
-            if score > 0.72:
+            if score > 0.70:
                 matched_name = person_label
 
     last_debug_info = f"Sonuç: {matched_name} (En yakın: {best_candidate} | Skor: {best_score:.2f})"
