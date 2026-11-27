@@ -1,6 +1,4 @@
 flask
 opencv-python-headless
-mediapipe
 numpy
 requests
-pillow
