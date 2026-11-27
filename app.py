@@ -1,4 +1,6 @@
 import os
+import base64
+import threading
 import cv2
 import numpy as np
 import requests
@@ -8,6 +10,7 @@ app = Flask(__name__)
 
 SCRIPT_URL = "https://script.google.com/macros/s/AKfycby2B06NdXpPVYU76Nzj7EOkrZUtpYegBbbsc4uQvoKBLsF87HLQy4tuLoGBhsm8oquZ2A/exec"
 DB_DIR = "known_faces"
+LAST_CAPTURE_PATH = "last_capture.jpg"
 os.makedirs(DB_DIR, exist_ok=True)
 
 HTML_PAGE = """
@@ -18,23 +21,38 @@ HTML_PAGE = """
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>ESP32-CAM Yüz Tanıma Paneli</title>
   <style>
-    body { font-family: Arial, sans-serif; max-width: 520px; margin: 30px auto; padding: 0 16px; background: #f4f6f8; }
-    .card { background: white; padding: 20px; border-radius: 12px; box-shadow: 0 2px 8px rgba(0,0,0,0.08); margin-bottom: 20px; }
+    body { font-family: Arial, sans-serif; max-width: 520px; margin: 24px auto; padding: 0 16px; background: #f4f6f8; }
+    .card { background: white; padding: 20px; border-radius: 12px; box-shadow: 0 2px 8px rgba(0,0,0,0.08); margin-bottom: 18px; }
     input, button { width: 100%; padding: 12px; margin-top: 10px; border-radius: 8px; border: 1px solid #ccc; box-sizing: border-box; font-size: 15px; }
     button { background: #1a73e8; color: white; border: none; font-weight: bold; cursor: pointer; }
+    .green-btn { background: #188038; }
     .del-btn { background: #d93025; width: auto; padding: 6px 12px; font-size: 13px; margin-top: 0; }
     .person-item { display: flex; justify-content: space-between; align-items: center; padding: 10px 0; border-bottom: 1px solid #eee; }
     .msg { padding: 10px; background: #e8f0fe; color: #1967d2; border-radius: 8px; margin-bottom: 15px; }
+    img.preview { width: 100%; max-height: 260px; object-fit: contain; border-radius: 8px; border: 1px solid #ddd; margin-top: 10px; background: #000; }
   </style>
 </head>
 <body>
   <div class="card">
-    <h2>Yeni Kişi Tanımla</h2>
+    <h2>Kameradan Son Gelen Kare</h2>
     {% if message %}<div class="msg">{{ message }}</div>{% endif %}
+    {% if last_img_b64 %}
+      <img class="preview" src="data:image/jpeg;base64,{{ last_img_b64 }}" alt="Son Kare">
+      <form method="post" action="/save_last">
+        <input type="text" name="name" placeholder="Bu Kişinin Adı (Örn: Umut Yeliz)" required>
+        <button type="submit" class="green-btn">Bu Görüntüyü Kişi Olarak Kaydet</button>
+      </form>
+    {% else %}
+      <p style="color:#666;">Henüz kameradan görüntü gelmedi. Kameraya baktıktan sonra sayfayı yenileyin.</p>
+    {% endif %}
+  </div>
+
+  <div class="card">
+    <h3>Galeriden Fotoğraf Yükle</h3>
     <form method="post" action="/add" enctype="multipart/form-data">
-      <input type="text" name="name" placeholder="Kişinin Adı Soyadı (Örn: Umut Yeliz)" required>
+      <input type="text" name="name" placeholder="Kişinin Adı Soyadı" required>
       <input type="file" name="photo" accept="image/*" required>
-      <button type="submit">Kişiyi Sisteme Kaydet</button>
+      <button type="submit">Dosyadan Kaydet</button>
     </form>
   </div>
 
@@ -59,7 +77,7 @@ HTML_PAGE = """
 def get_embedding(img_bgr):
     h, w = img_bgr.shape[:2]
     cy, cx = h // 2, w // 2
-    size = int(min(h, w) * 0.65)
+    size = int(min(h, w) * 0.55)
     y1, y2 = max(0, cy - size // 2), min(h, cy + size // 2)
     x1, x2 = max(0, cx - size // 2), min(w, cx + size // 2)
     roi = img_bgr[y1:y2, x1:x2]
@@ -79,11 +97,31 @@ def get_embedding(img_bgr):
         vec = vec / norm
     return vec
 
+def log_to_sheets_async(person_name):
+    try:
+        requests.get(SCRIPT_URL, params={"person": person_name}, timeout=8)
+    except Exception:
+        pass
+
 @app.route("/", methods=["GET"])
 def index():
     msg = request.args.get("msg", "")
     people = [os.path.splitext(f)[0].replace("_", " ") for f in sorted(os.listdir(DB_DIR)) if f.endswith(".jpg")]
-    return render_template_string(HTML_PAGE, people=people, message=msg)
+    last_img_b64 = None
+    if os.path.exists(LAST_CAPTURE_PATH):
+        with open(LAST_CAPTURE_PATH, "rb") as f:
+            last_img_b64 = base64.b64encode(f.read()).decode("utf-8")
+    return render_template_string(HTML_PAGE, people=people, message=msg, last_img_b64=last_img_b64)
+
+@app.route("/save_last", methods=["POST"])
+def save_last():
+    name = request.form.get("name", "").strip()
+    if not name or not os.path.exists(LAST_CAPTURE_PATH):
+        return redirect(url_for("index", msg="Kayıt için önce kameradan görüntü alınmalıdır."))
+    img = cv2.imread(LAST_CAPTURE_PATH)
+    safe_name = name.replace(" ", "_") + ".jpg"
+    cv2.imwrite(os.path.join(DB_DIR, safe_name), img)
+    return redirect(url_for("index", msg=f"'{name}' kamera karesiyle kaydedildi!"))
 
 @app.route("/add", methods=["POST"])
 def add_person():
@@ -91,12 +129,10 @@ def add_person():
     file = request.files.get("photo")
     if not name or not file:
         return redirect(url_for("index", msg="İsim ve fotoğraf zorunludur."))
-
     file_bytes = np.frombuffer(file.read(), np.uint8)
     img = cv2.imdecode(file_bytes, cv2.IMREAD_COLOR)
     if img is None:
         return redirect(url_for("index", msg="Geçersiz fotoğraf formatı."))
-
     safe_name = name.replace(" ", "_") + ".jpg"
     cv2.imwrite(os.path.join(DB_DIR, safe_name), img)
     return redirect(url_for("index", msg=f"'{name}' başarıyla kaydedildi!"))
@@ -121,6 +157,8 @@ def recognize():
     if frame is None:
         return "BAD_IMAGE", 400
 
+    cv2.imwrite(LAST_CAPTURE_PATH, frame)
+
     vec_normal = get_embedding(frame)
     vec_flip = get_embedding(cv2.flip(frame, 1))
 
@@ -135,17 +173,12 @@ def recognize():
             continue
         ref_vec = get_embedding(ref_img)
         score = max(float(np.dot(vec_normal, ref_vec)), float(np.dot(vec_flip, ref_vec)))
-        print(f"Karsilastirma -> {fname}: {score:.3f}", flush=True)
         if score > best_score:
             best_score = score
-            if score > 0.58:
+            if score > 0.62:
                 matched_name = os.path.splitext(fname)[0].replace("_", " ")
 
-    try:
-        requests.get(SCRIPT_URL, params={"person": matched_name}, timeout=10)
-    except Exception:
-        pass
-
+    threading.Thread(target=log_to_sheets_async, args=(matched_name,), daemon=True).start()
     return matched_name, 200
 
 if __name__ == "__main__":
