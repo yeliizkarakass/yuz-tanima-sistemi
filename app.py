@@ -54,7 +54,6 @@ def load_db_from_sheets(force=False):
                     loaded.append({"name": it["name"], "angle": it["angle"], "vec": vec})
                 face_db = loaded
                 db_loaded = True
-                print(f"Sheets DB yuklendi: {len(face_db)} vektor", flush=True)
         except Exception as e:
             print("DB yukleme hatasi:", e, flush=True)
 
@@ -75,9 +74,7 @@ HTML_PAGE = """
       --text: #f8fafc;
       --muted: #94a3b8;
       --primary: #3b82f6;
-      --primary-hover: #2563eb;
       --success: #10b981;
-      --danger: #ef4444;
       --warning-bg: rgba(245, 158, 11, 0.15);
       --warning-text: #fbbf24;
     }
@@ -91,11 +88,8 @@ HTML_PAGE = """
       margin: 0 auto;
       line-height: 1.5;
     }
-    header {
-      text-align: center;
-      padding: 12px 0 20px;
-    }
-    header h1 { font-size: 22px; font-weight: 700; letter-spacing: -0.3px; }
+    header { text-align: center; padding: 12px 0 20px; }
+    header h1 { font-size: 22px; font-weight: 700; }
     header p { font-size: 13px; color: var(--muted); margin-top: 4px; }
     .card {
       background: var(--card);
@@ -130,12 +124,7 @@ HTML_PAGE = """
       overflow: hidden;
       border: 2px solid var(--card-border);
     }
-    video, img.esp-img {
-      width: 100%;
-      height: 100%;
-      object-fit: cover;
-      display: block;
-    }
+    video, img.esp-img { width: 100%; height: 100%; object-fit: cover; display: block; }
     video { transform: scaleX(-1); }
     .face-guide {
       position: absolute;
@@ -143,7 +132,6 @@ HTML_PAGE = """
       border: 2px dashed rgba(59, 130, 246, 0.75);
       border-radius: 50%;
       pointer-events: none;
-      transition: border-color 0.2s;
     }
     .face-guide.active {
       border-color: #10b981;
@@ -155,8 +143,7 @@ HTML_PAGE = """
       bottom: 10px;
       left: 10px;
       right: 10px;
-      background: rgba(15, 23, 42, 0.85);
-      backdrop-filter: blur(6px);
+      background: rgba(15, 23, 42, 0.88);
       padding: 8px 12px;
       border-radius: 10px;
       font-size: 13px;
@@ -190,7 +177,6 @@ HTML_PAGE = """
       font-size: 15px;
       outline: none;
     }
-    input[type="text"]:focus { border-color: var(--primary); }
     .btn-row { display: flex; gap: 10px; margin-top: 12px; }
     button {
       width: 100%;
@@ -202,9 +188,7 @@ HTML_PAGE = """
       cursor: pointer;
       color: white;
       background: var(--primary);
-      transition: opacity 0.2s, transform 0.1s;
     }
-    button:active { transform: scale(0.99); }
     button:disabled { opacity: 0.5; cursor: not-allowed; }
     .btn-success { background: var(--success); }
     .btn-outline { background: transparent; border: 1px solid var(--card-border); color: var(--muted); }
@@ -256,7 +240,6 @@ HTML_PAGE = """
     <div class="msg-box">{{ message }}</div>
   {% endif %}
 
-  <!-- 1. TELEFON KAMERASI İLE KESİNTİSİZ BİYOMETRİK KAYIT -->
   <div class="card">
     <div class="card-title">
       <span>1. Telefon Kamerasıyla Hızlı Kayıt</span>
@@ -264,7 +247,7 @@ HTML_PAGE = """
     </div>
 
     <div class="video-wrap">
-      <video id="phoneVideo" autoplay playsinline muted></video>
+      <video id="phoneVideo" autoplay playsinline webkit-playsinline muted></video>
       <div class="face-guide" id="faceGuide"></div>
       <div class="overlay-instruction" id="guideText">Kamerayı açıp yüzünüzü çerçevenin içine hizalayın</div>
     </div>
@@ -281,21 +264,19 @@ HTML_PAGE = """
     </div>
   </div>
 
-  <!-- 2. ESP32-CAM CANLI TANIMA MONİTÖRÜ -->
   <div class="card">
     <div class="card-title">
       <span>2. ESP32-CAM Canlı Tanıma Akışı</span>
       <span class="status-pill">Bulut Aktif</span>
     </div>
     <div class="debug-box" id="espDebug">{{ debug_info }}</div>
-    <div class="video-wrap" style="aspect-ratio: 4/3;">
+    <div class="video-wrap">
       <img id="espPreview" class="esp-img" src="/latest.jpg?t=0" alt="ESP32 Son Kare" onerror="this.style.opacity=0.25">
     </div>
   </div>
 
-  <!-- 3. GALERİDEN YÜKLEME ALTERNATİFİ -->
   <div class="card">
-    <div class="card-title"><span>3. Galeriden Fotoğraf Yükle</span></div>
+    <div class="card-title"><span>3. Galeriden / Anlık Fotoğraf Çekerek Yükle</span></div>
     <form method="post" action="/upload_photos" enctype="multipart/form-data">
       <input type="text" name="name" placeholder="Kişinin Adı Soyadı" required>
       <input type="file" name="photos" accept="image/*" multiple required>
@@ -303,7 +284,6 @@ HTML_PAGE = """
     </form>
   </div>
 
-  <!-- 4. KALICI BULUT VERİTABANI -->
   <div class="card">
     <div class="card-title">
       <span>Kayıtlı Profiller ({{ grouped|length }})</span>
@@ -334,19 +314,49 @@ HTML_PAGE = """
     let scanning = false;
 
     async function initPhoneCamera() {
+      const guideText = document.getElementById("guideText");
+      if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
+        guideText.innerText = "Hata: Tarayıcı kamera API'sini desteklemiyor (HTTPS gerekli).";
+        return;
+      }
+
       try {
-        stream = await navigator.mediaDevices.getUserMedia({
-          video: { facingMode: "user", width: { ideal: 640 }, height: { ideal: 480 } },
-          audio: false
-        });
+        if (stream) {
+          stream.getTracks().forEach(t => t.stop());
+        }
+
+        // iOS Safari için en uyumlu sade kamera kısıtları
+        try {
+          stream = await navigator.mediaDevices.getUserMedia({
+            video: { facingMode: "user" },
+            audio: false
+          });
+        } catch (e1) {
+          // Ön kamera başarısız olursa varsayılan herhangi bir kamerayı dene
+          stream = await navigator.mediaDevices.getUserMedia({
+            video: true,
+            audio: false
+          });
+        }
+
         const video = document.getElementById("phoneVideo");
+        video.setAttribute("playsinline", "true");
+        video.setAttribute("webkit-playsinline", "true");
+        video.muted = true;
         video.srcObject = stream;
-        document.getElementById("camBadge").innerText = "Canlı 30 FPS";
+
+        await new Promise((resolve) => {
+          video.onloadedmetadata = () => resolve();
+          setTimeout(resolve, 1000);
+        });
+        await video.play();
+
+        document.getElementById("camBadge").innerText = "Canlı Akış";
         document.getElementById("startScanBtn").disabled = false;
         document.getElementById("openCamBtn").innerText = "Kamera Açık";
-        document.getElementById("guideText").innerText = "İsmi yazın ve '3 Açılı Kaydı Başlat' butonuna basın";
+        guideText.innerText = "İsmi yazın ve '3 Açılı Kaydı Başlat' butonuna basın";
       } catch (err) {
-        alert("Kamera izni alınamadı. Tarayıcı ayarlarından kamera izni verin veya HTTPS kullandığınızdan emin olun.");
+        guideText.innerText = "Kamera Hatası (" + (err.name || "Bilinmeyen") + "): " + (err.message || "Erişim reddedildi");
       }
     }
 
@@ -450,7 +460,6 @@ HTML_PAGE = """
 
 def extract_biometric_vector(img_bgr):
     h, w = img_bgr.shape[:2]
-    # Büyük telefon fotoğraflarını hız ve doğruluk için ölçekle
     max_dim = max(h, w)
     if max_dim > 640:
         scale = 640.0 / max_dim
@@ -532,7 +541,6 @@ def api_register_frame():
     face_db.append({"name": name, "angle": angle, "vec": vec_orig})
     threading.Thread(target=save_vector_async, args=(name, angle, vec_orig), daemon=True).start()
 
-    # Yatay aynalanmış biyometrik vektörü de otomatik çıkar
     vec_flip = extract_biometric_vector(cv2.flip(img, 1))
     if vec_flip is not None:
         face_db.append({"name": name, "angle": f"{angle}-Ayna", "vec": vec_flip})
@@ -604,7 +612,6 @@ def recognize():
         threading.Thread(target=log_to_sheets_async, args=("Tanimsiz Kisi",), daemon=True).start()
         return "Tanimsiz Kisi", 200
 
-    # Kişi bazlı çoklu açı skorlaması
     person_scores = {}
     for item in face_db:
         score = float(recognizer.match(query_vec, item["vec"], cv2.FaceRecognizerSF_FR_COSINE))
@@ -618,14 +625,12 @@ def recognize():
         scores_sorted = sorted(scores, reverse=True)
         peak = scores_sorted[0]
         top_avg = float(np.mean(scores_sorted[:3]))
-        # En iyi eşleşme ile en iyi 3 açının ortalamasını birleştir
         combined = (peak * 0.7) + (top_avg * 0.3)
         if combined > best_final_score:
             best_final_score = combined
             best_peak = peak
             best_person = pname
 
-    # Hem en yüksek açı >= 0.45 hem birleşik skor >= 0.41 olmalı
     if best_person and best_peak >= 0.45 and best_final_score >= 0.41:
         matched_name = best_person
     else:
